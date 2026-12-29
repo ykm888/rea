@@ -1,0 +1,183 @@
+# 运行 rea（Reverse Engineer Anything）拆解 888.apk，并编译 rea 本身
+# 放进你 fork 的 rea 仓库：.github/workflows/运行rea拆解888.yml
+# 注意：fork 的 rea 是公开仓库。888.apk 传进去全世界能下载。
+# 不想公开，就把这个文件放进私有仓库，并把下面 checkout 的 repository 改成 morluto/rea。
+# 只做静态拆解，不运行APK。只拆自己有权看的APP。
+
+name: 运行rea拆解888
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_path:
+        description: "要拆的APK路径"
+        required: true
+        default: "888.apk"
+      also_build_android:
+        description: "仓库里有安卓项目时，是否顺带编译APK"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rea-dissect:
+    name: 编译rea并拆解888
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 拉取rea代码（含子模块）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          # 放私有仓库运行时，取消下面两行注释，改成从官方仓库拉rea：
+          # repository: morluto/rea
+          # path: rea
+
+      - name: 安装Node.js 24（rea要求）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: 安装Java 17（jadx引擎要用）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装rea依赖
+        run: npm ci
+
+      - name: 编译rea
+        run: npm run build:cached
+
+      - name: 检查rea能不能启动
+        run: |
+          mkdir -p 结果
+          node scripts/rea.mjs --help > 结果/rea命令列表.txt 2>&1 || true
+          head -20 结果/rea命令列表.txt
+          node scripts/rea.mjs doctor > 结果/rea体检.txt 2>&1 || true
+          cat 结果/rea体检.txt
+          node scripts/rea.mjs capabilities > 结果/rea能力列表.txt 2>&1 || true
+
+      - name: 检查888.apk在不在
+        id: check_apk
+        run: |
+          if [ -f "${{ inputs.apk_path }}" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            ls -lh "${{ inputs.apk_path }}"
+            sha256sum "${{ inputs.apk_path }}"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "仓库里没有 ${{ inputs.apk_path }}，这次只编译和体检rea，不拆解。"
+            echo "要拆解：把APK改名为888.apk放进仓库根目录，再运行一次。"
+          fi
+
+      - name: rea拆解888（包信息、权限、清单）
+        if: steps.check_apk.outputs.found == 'true'
+        run: |
+          node scripts/rea.mjs inspect-android-package "${{ inputs.apk_path }}" \
+            --detail summary --evidence_output 结果/888完整证据.json \
+            --format md > 结果/888包信息.md 2>&1 || \
+          node scripts/rea.mjs inspect-android-package "${{ inputs.apk_path }}" \
+            --format md > 结果/888包信息.md 2>&1 || true
+          cat 结果/888包信息.md
+
+      - name: rea拆解888（签名证书）
+        if: steps.check_apk.outputs.found == 'true'
+        run: |
+          node scripts/rea.mjs inspect-apk-signature "${{ inputs.apk_path }}" \
+            --format md > 结果/888签名.md 2>&1 || true
+          cat 结果/888签名.md
+
+      - name: rea拆解888（类清单）
+        if: steps.check_apk.outputs.found == 'true'
+        run: |
+          node scripts/rea.mjs search-android-classes "${{ inputs.apk_path }}" "" \
+            --format md > 结果/888类清单.md 2>&1 || true
+          head -100 结果/888类清单.md
+
+      - name: 下载apktool并解资源
+        if: steps.check_apk.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p tools
+          gh release download --repo iBotPeaches/Apktool --pattern "apktool_*.jar" --dir tools || true
+          APKTOOL_JAR=$(ls tools/apktool_*.jar 2>/dev/null | head -1)
+          if [ -n "$APKTOOL_JAR" ]; then
+            java -jar "$APKTOOL_JAR" d -f "${{ inputs.apk_path }}" -o 结果/apktool解包 || echo "apktool解包失败，看日志"
+          fi
+
+      - name: 提取网址列表
+        if: steps.check_apk.outputs.found == 'true'
+        run: |
+          grep -rhoE "https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+" 结果/ 2>/dev/null \
+            | sort -u > 结果/网址列表.txt || true
+          echo "共 $(wc -l < 结果/网址列表.txt) 个网址"
+          head -100 结果/网址列表.txt
+
+      - name: 生成报告
+        if: always()
+        run: |
+          {
+            echo "# rea运行报告"
+            echo
+            echo "- 时间：$(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "- rea版本：$(node -p "require('./package.json').version" 2>/dev/null || echo 未知)"
+            echo "- 拆解文件：${{ inputs.apk_path }}（存在：${{ steps.check_apk.outputs.found }}）"
+            echo
+            echo "## 文件说明"
+            echo "- rea命令列表.txt / rea体检.txt / rea能力列表.txt：rea编译和启动检查"
+            echo "- 888包信息.md：包名、版本、权限、组件清单"
+            echo "- 888签名.md：签名证书"
+            echo "- 888类清单.md：APP里的类"
+            echo "- apktool解包/：资源和清单文件"
+            echo "- 网址列表.txt：APP里写死的网址"
+          } > 结果/报告.md
+          cat 结果/报告.md
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rea拆解结果
+          path: 结果/
+          retention-days: 14
+
+  build-android:
+    name: 编译安卓APP（可选）
+    if: inputs.also_build_android
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 拉取仓库
+        uses: actions/checkout@v4
+
+      - name: 安装Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装安卓SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 编译APK
+        run: |
+          if [ ! -f gradlew ]; then
+            echo "仓库根目录没有gradlew，不是安卓项目，跳过编译。"
+            exit 0
+          fi
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: 上传APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: 编译好的APK
+          path: "**/outputs/apk/**/*.apk"
+          retention-days: 14
+          if-no-files-found: ignore
