@@ -1,0 +1,83 @@
+# 编译APP工作流
+# 用法：把安卓项目代码放进仓库，在 GitHub 的 Actions 页面手动运行，
+# 或往 main 分支提交代码自动运行。跑完在 Artifacts 里下载「APK安装包」。
+# 默认编译 debug 版（能直接装手机）。正式签名版把任务改成 assembleRelease，
+# 并把签名文件放进 Secrets，不要把密码写进仓库。
+
+name: 编译APP
+
+on:
+  workflow_dispatch:
+    inputs:
+      gradle_task:
+        description: "编译任务，一般不用改"
+        required: true
+        default: "assembleDebug"
+      project_dir:
+        description: "项目所在目录，代码在仓库根目录就填 ."
+        required: true
+        default: "."
+  push:
+    branches: [main]
+    paths:
+      - "**.kt"
+      - "**.java"
+      - "**.xml"
+      - "**.gradle"
+      - "**.gradle.kts"
+      - "gradle/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 拉取仓库
+        uses: actions/checkout@v4
+
+      - name: 安装Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装安卓SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 缓存Gradle（加快下次编译）
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: 检查项目结构
+        working-directory: ${{ inputs.project_dir || '.' }}
+        run: |
+          ls -la
+          if [ ! -f gradlew ]; then
+            echo "没找到 gradlew。这不是标准的安卓Gradle项目，或项目目录填错了。"
+            exit 1
+          fi
+          chmod +x gradlew
+
+      - name: 编译APK
+        working-directory: ${{ inputs.project_dir || '.' }}
+        run: ./gradlew ${{ inputs.gradle_task || 'assembleDebug' }} --stacktrace
+
+      - name: 找编译好的APK
+        run: |
+          find . -path "*/outputs/apk/*" -iname "*.apk" -exec ls -lh {} \;
+
+      - name: 上传APK安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: APK安装包
+          path: "**/outputs/apk/**/*.apk"
+          retention-days: 14
+          if-no-files-found: error
